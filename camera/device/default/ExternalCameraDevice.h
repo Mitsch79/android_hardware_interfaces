@@ -127,6 +127,8 @@ class ExternalCameraDevice : public BnCameraDevice {
     bool mInitialized = false;
     bool mInitFailed = false;
     std::string mCameraId;
+    int mV500Facing = -1;
+    bool mV500Focus = false;
     std::string mDevicePath;
     const ExternalCameraConfig& mCfg;
     std::vector<SupportedV4L2Format> mSupportedFormats;

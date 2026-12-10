@@ -137,11 +137,12 @@ struct SupportedV4L2Format {
 // A Base class with basic information about a frame
 struct Frame : public std::enable_shared_from_this<Frame> {
   public:
-    Frame(uint32_t width, uint32_t height, uint32_t fourcc);
+    Frame(uint32_t width, uint32_t height, uint32_t fourcc, size_t stride = 0);
     virtual ~Frame();
     const int32_t mWidth;
     const int32_t mHeight;
     const uint32_t mFourcc;
+    const size_t mStride;
 
     // getData might involve map/allocation
     virtual int getData(uint8_t** outData, size_t* dataSize) = 0;
@@ -152,12 +153,13 @@ struct Frame : public std::enable_shared_from_this<Frame> {
 class V4L2Frame : public Frame {
   public:
     V4L2Frame(uint32_t w, uint32_t h, uint32_t fourcc, int bufIdx, int fd, uint32_t dataSize,
-              uint64_t offset);
+              uint64_t offset, size_t stride);
     virtual ~V4L2Frame();
 
     virtual int getData(uint8_t** outData, size_t* dataSize) override;
 
     const int mBufferIndex;  // for later enqueue
+    int getFd() const { return mFd; }
     int map(uint8_t** data, size_t* dataSize);
     int unmap();
 
@@ -216,6 +218,7 @@ struct HalRequest {
     common::V1_0::helper::CameraMetadata setting;
     std::shared_ptr<Frame> frameIn;
     nsecs_t shutterTs;
+    uint8_t v500AfState = UINT8_MAX;
     std::vector<HalStreamBuffer> buffers;
 };
 

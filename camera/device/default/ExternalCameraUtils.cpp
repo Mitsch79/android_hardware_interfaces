@@ -238,13 +238,14 @@ double SupportedV4L2Format::FrameRate::getFramesPerSecond() const {
     return static_cast<double>(durationDenominator) / durationNumerator;
 }
 
-Frame::Frame(uint32_t width, uint32_t height, uint32_t fourcc)
-    : mWidth(width), mHeight(height), mFourcc(fourcc) {}
+Frame::Frame(uint32_t width, uint32_t height, uint32_t fourcc, size_t stride)
+    : mWidth(width), mHeight(height), mFourcc(fourcc), mStride(stride) {}
 Frame::~Frame() {}
 
 V4L2Frame::V4L2Frame(uint32_t w, uint32_t h, uint32_t fourcc, int bufIdx, int fd, uint32_t dataSize,
-                     uint64_t offset)
-    : Frame(w, h, fourcc), mBufferIndex(bufIdx), mFd(fd), mDataSize(dataSize), mOffset(offset) {}
+                     uint64_t offset, size_t stride)
+    : Frame(w, h, fourcc, stride),
+      mBufferIndex(bufIdx), mFd(fd), mDataSize(dataSize), mOffset(offset) {}
 
 V4L2Frame::~V4L2Frame() {
     unmap();
@@ -825,7 +826,7 @@ status_t fillCaptureResultCommon(CameraMetadata& md, nsecs_t timestamp,
 #undef UPDATE
 
 AllocatedV4L2Frame::AllocatedV4L2Frame(std::shared_ptr<V4L2Frame> frameIn)
-    : Frame(frameIn->mWidth, frameIn->mHeight, frameIn->mFourcc) {
+    : Frame(frameIn->mWidth, frameIn->mHeight, frameIn->mFourcc, frameIn->mStride) {
     uint8_t* dataIn;
     size_t dataSize;
     if (frameIn->getData(&dataIn, &dataSize) != 0) {

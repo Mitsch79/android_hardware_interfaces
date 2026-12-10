@@ -26,7 +26,7 @@
 #include <linux/videodev2.h>
 #include <log/log.h>
 #include <sys/inotify.h>
-#include <regex>
+#include <algorithm>
 
 namespace android {
 namespace hardware {
@@ -40,28 +40,12 @@ using ::android::hardware::camera::device::implementation::fromStatus;
 using ::android::hardware::camera::external::common::ExternalCameraConfig;
 
 namespace {
-// "device@<version>/external/<id>"
-const std::regex kDeviceNameRE("device@([0-9]+\\.[0-9]+)/external/(.+)");
 const int kMaxDevicePathLen = 256;
 constexpr char kDevicePath[] = "/dev/";
 constexpr char kPrefix[] = "video";
 constexpr int kPrefixLen = sizeof(kPrefix) - 1;
 constexpr int kDevicePrefixLen = sizeof(kDevicePath) + kPrefixLen - 1;
 
-bool matchDeviceName(int cameraIdOffset, const std::string& deviceName, std::string* deviceVersion,
-                     std::string* cameraDevicePath) {
-    std::smatch sm;
-    if (std::regex_match(deviceName, sm, kDeviceNameRE)) {
-        if (deviceVersion != nullptr) {
-            *deviceVersion = sm[1];
-        }
-        if (cameraDevicePath != nullptr) {
-            *cameraDevicePath = "/dev/video" + std::to_string(std::stoi(sm[2]) - cameraIdOffset);
-        }
-        return true;
-    }
-    return false;
-}
 }  // namespace
 
 ExternalCameraProvider::ExternalCameraProvider() : mCfg(ExternalCameraConfig::loadFromCfg()) {
@@ -79,13 +63,17 @@ ndk::ScopedAStatus ExternalCameraProvider::setCallback(
         return fromStatus(Status::ILLEGAL_ARGUMENT);
     }
 
+    std::vector<std::string> presentCameras;
     {
         Mutex::Autolock _l(mLock);
         mCallback = in_callback;
+        for (const auto& camera : mCameraDevicePaths) {
+            presentCameras.push_back(camera.first);
+        }
     }
 
-    for (const auto& pair : mCameraStatusMap) {
-        mCallback->cameraDeviceStatusChange(pair.first, pair.second);
+    for (const auto& name : presentCameras) {
+        in_callback->cameraDeviceStatusChange(name, CameraDeviceStatus::PRESENT);
     }
     return fromStatus(Status::OK);
 }
@@ -115,19 +103,15 @@ ndk::ScopedAStatus ExternalCameraProvider::getCameraDeviceInterface(
     if (_aidl_return == nullptr) {
         return fromStatus(Status::ILLEGAL_ARGUMENT);
     }
-    std::string cameraDevicePath, deviceVersion;
-    bool match = matchDeviceName(mCfg.cameraIdOffset, in_cameraDeviceName, &deviceVersion,
-                                 &cameraDevicePath);
-
-    if (!match) {
-        *_aidl_return = nullptr;
-        return fromStatus(Status::ILLEGAL_ARGUMENT);
-    }
-
-    if (mCameraStatusMap.count(in_cameraDeviceName) == 0 ||
-        mCameraStatusMap[in_cameraDeviceName] != CameraDeviceStatus::PRESENT) {
-        *_aidl_return = nullptr;
-        return fromStatus(Status::ILLEGAL_ARGUMENT);
+    std::string cameraDevicePath;
+    {
+        Mutex::Autolock _l(mLock);
+        auto camera = mCameraDevicePaths.find(in_cameraDeviceName);
+        if (camera == mCameraDevicePaths.end()) {
+            *_aidl_return = nullptr;
+            return fromStatus(Status::ILLEGAL_ARGUMENT);
+        }
+        cameraDevicePath = camera->second;
     }
 
     ALOGV("Constructing external camera device");
@@ -172,21 +156,25 @@ ndk::ScopedAStatus ExternalCameraProvider::isConcurrentStreamCombinationSupporte
     return fromStatus(Status::OK);
 }
 
-void ExternalCameraProvider::addExternalCamera(const char* devName) {
-    ALOGV("%s: ExtCam: adding %s to External Camera HAL!", __FUNCTION__, devName);
-    Mutex::Autolock _l(mLock);
-    std::string deviceName;
-    std::string cameraId =
-            std::to_string(mCfg.cameraIdOffset + std::atoi(devName + kDevicePrefixLen));
-    deviceName =
+void ExternalCameraProvider::addExternalCamera(const char* devName, const std::string& cameraId) {
+    const std::string deviceName =
             std::string("device@") + ExternalCameraDevice::kDeviceVersion + "/external/" + cameraId;
-    mCameraStatusMap[deviceName] = CameraDeviceStatus::PRESENT;
-    if (mCallback != nullptr) {
-        mCallback->cameraDeviceStatusChange(deviceName, CameraDeviceStatus::PRESENT);
+    std::shared_ptr<ICameraProviderCallback> callback;
+    {
+        Mutex::Autolock _l(mLock);
+        if (!mCameraDevicePaths.emplace(deviceName, devName).second) {
+            return;
+        }
+        callback = mCallback;
+    }
+    if (callback != nullptr) {
+        callback->cameraDeviceStatusChange(deviceName, CameraDeviceStatus::PRESENT);
     }
 }
 
 void ExternalCameraProvider::deviceAdded(const char* devName) {
+    std::string cameraId =
+            std::to_string(mCfg.cameraIdOffset + std::atoi(devName + kDevicePrefixLen));
     {
         base::unique_fd fd(::open(devName, O_RDWR));
         if (fd.get() < 0) {
@@ -205,6 +193,14 @@ void ExternalCameraProvider::deviceAdded(const char* devName) {
             ALOGW("%s device %s does not support VIDEO_CAPTURE", __FUNCTION__, devName);
             return;
         }
+
+        // Camcorder profiles use stable IDs for the two built-in V500 sensors.
+        const char* card = reinterpret_cast<const char*>(capability.card);
+        if (!strncmp(card, "v500-rear", sizeof(capability.card))) {
+            cameraId = "0";
+        } else if (!strncmp(card, "v500-front", sizeof(capability.card))) {
+            cameraId = "1";
+        }
     }
 
     // See if we can initialize ExternalCameraDevice correctly
@@ -215,26 +211,26 @@ void ExternalCameraProvider::deviceAdded(const char* devName) {
         return;
     }
     deviceImpl.reset();
-    addExternalCamera(devName);
+    addExternalCamera(devName, cameraId);
 }
 
 void ExternalCameraProvider::deviceRemoved(const char* devName) {
-    Mutex::Autolock _l(mLock);
     std::string deviceName;
-    std::string cameraId =
-            std::to_string(mCfg.cameraIdOffset + std::atoi(devName + kDevicePrefixLen));
-
-    deviceName =
-            std::string("device@") + ExternalCameraDevice::kDeviceVersion + "/external/" + cameraId;
-
-    if (mCameraStatusMap.erase(deviceName) == 0) {
-        // Unknown device, do not fire callback
-        ALOGE("%s: cannot find camera device to remove %s", __FUNCTION__, devName);
-        return;
+    std::shared_ptr<ICameraProviderCallback> callback;
+    {
+        Mutex::Autolock _l(mLock);
+        auto camera = std::find_if(mCameraDevicePaths.begin(), mCameraDevicePaths.end(),
+                                   [devName](const auto& item) { return item.second == devName; });
+        if (camera == mCameraDevicePaths.end()) {
+            ALOGE("%s: cannot find camera device to remove %s", __FUNCTION__, devName);
+            return;
+        }
+        deviceName = camera->first;
+        mCameraDevicePaths.erase(camera);
+        callback = mCallback;
     }
-
-    if (mCallback != nullptr) {
-        mCallback->cameraDeviceStatusChange(deviceName, CameraDeviceStatus::NOT_PRESENT);
+    if (callback != nullptr) {
+        callback->cameraDeviceStatusChange(deviceName, CameraDeviceStatus::NOT_PRESENT);
     }
 }
 

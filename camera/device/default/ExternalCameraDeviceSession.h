@@ -18,6 +18,7 @@
 #define HARDWARE_INTERFACES_CAMERA_DEVICE_DEFAULT_EXTERNALCAMERADEVICESESSION_H_
 
 #include <ExternalCameraUtils.h>
+#include "V500ContrastAf.h"
 #include <SimpleThread.h>
 #include <aidl/android/hardware/camera/common/Status.h>
 #include <aidl/android/hardware/camera/device/BnCameraDeviceSession.h>
@@ -127,7 +128,8 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
     class BufferRequestThread : public SimpleThread {
       public:
         BufferRequestThread(std::weak_ptr<OutputThreadInterface> parent,
-                            std::shared_ptr<ICameraDeviceCallback> callbacks);
+                            std::shared_ptr<ICameraDeviceCallback> callbacks,
+                            bool waitForFrameworkBuffers);
 
         int requestBufferStart(const std::vector<HalStreamBuffer>&);
         int waitForBufferRequestDone(
@@ -140,9 +142,11 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
 
         const std::weak_ptr<OutputThreadInterface> mParent;
         const std::shared_ptr<ICameraDeviceCallback> mCallbacks;
+        const bool mWaitForFrameworkBuffers;
 
         std::mutex mLock;
         bool mRequestingBuffer = false;
+        bool mRequestWorkerFailed = false;
 
         std::vector<HalStreamBuffer> mBufferReqs;
         std::vector<HalStreamBuffer> mPendingReturnBufferReqs;
@@ -204,6 +208,7 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
                              const common::V1_0::helper::CameraMetadata& settings);
 
         void clearIntermediateBuffers();
+        void updateV500Autofocus(HalRequest&, const uint8_t* data, size_t dataSize);
 
         const std::weak_ptr<OutputThreadInterface> mParent;
         const CroppingType mCroppingType;
@@ -231,6 +236,10 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
         std::vector<uint8_t> mMuteTestPatternFrame;
         uint32_t mTestPatternData[4] = {0, 0, 0, 0};
         bool mCameraMuted = false;
+        ::v500::camera::ContrastAutofocus mV500Autofocus;
+        uint8_t mV500PreviousTrigger = ANDROID_CONTROL_AF_TRIGGER_IDLE;
+        bool mV500FocusFailed = false;
+        nsecs_t mV500FocusMoveDoneNs = 0;
         uint32_t mBlobBufferSize = 0;  // 0 -> HAL derive buffer size, else: use given size
 
         std::string mExifMake;
@@ -250,7 +259,8 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
     Status initStatus() const;
     status_t initDefaultRequests();
 
-    status_t fillCaptureResult(common::V1_0::helper::CameraMetadata& md, nsecs_t timestamp);
+    status_t fillCaptureResult(common::V1_0::helper::CameraMetadata& md, nsecs_t timestamp,
+                               uint8_t v500AfState);
     int configureV4l2StreamLocked(const SupportedV4L2Format& fmt, double fps = 0.0);
     int v4l2StreamOffLocked();
 
@@ -338,6 +348,7 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
     std::condition_variable mV4L2BufferReturned;
     size_t mNumDequeuedV4l2Buffers = 0;
     uint32_t mMaxV4L2BufferSize = 0;
+    uint32_t mV4l2Stride = 0;
 
     // Not protected by mLock (but might be used when mLock is locked)
     std::shared_ptr<OutputThread> mOutputThread;

@@ -19,6 +19,8 @@
 #include <log/log.h>
 
 #include "ExternalCameraDeviceSession.h"
+#include "V500Nv21.h"
+#include "V500Raw10.h"
 
 #include <Exif.h>
 #include <ExternalCameraOfflineSession.h>
@@ -37,6 +39,7 @@
 #include <linux/videodev2.h>
 #include <sync/sync.h>
 #include <utils/Trace.h>
+#include <cmath>
 #include <deque>
 
 #define HAVE_JPEG  // required for libyuv.h to export MJPEG decode APIs
@@ -217,7 +220,9 @@ void ExternalCameraDeviceSession::initOutputThread() {
     // Grab a shared_ptr to 'this' from ndk::SharedRefBase::ref()
     std::shared_ptr<ExternalCameraDeviceSession> thiz = ref<ExternalCameraDeviceSession>();
 
-    mBufferRequestThread = std::make_shared<BufferRequestThread>(/*parent=*/thiz, mCallback);
+    const auto facing = mCameraCharacteristics.find(ANDROID_LENS_FACING);
+    const bool isV500 = facing.count == 1 && facing.data.u8[0] != ANDROID_LENS_FACING_EXTERNAL;
+    mBufferRequestThread = std::make_shared<BufferRequestThread>(thiz, mCallback, isV500);
     mBufferRequestThread->run();
     mOutputThread = std::make_shared<OutputThread>(/*parent=*/thiz, mCroppingType,
                                                    mCameraCharacteristics, mBufferRequestThread);
@@ -601,6 +606,10 @@ Status ExternalCameraDeviceSession::processOneCaptureRequest(const CaptureReques
         for (const auto& fr : mV4l2StreamingFmt.frameRates) {
             double f = fr.getFramesPerSecond();
             if (std::fabs(requestFpsMax - f) < 1.0) {
+                if (mV4l2StreamingFmt.fourcc == V4L2_PIX_FMT_NV21) {
+                    // Camera2 uses nominal integer rates for the sensor's discrete intervals.
+                    requestFpsMax = f;
+                }
                 fpsSupported = true;
                 break;
             }
@@ -918,7 +927,15 @@ status_t ExternalCameraDeviceSession::initDefaultRequests() {
     const uint8_t aePrecaptureTrigger = ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE;
     UPDATE(md, ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER, &aePrecaptureTrigger, 1);
 
-    const uint8_t afMode = ANDROID_CONTROL_AF_MODE_AUTO;
+    const auto facing = mCameraCharacteristics.find(ANDROID_LENS_FACING);
+    const bool isV500 = facing.count == 1 && facing.data.u8[0] != ANDROID_LENS_FACING_EXTERNAL;
+    const auto availableAfModes = mCameraCharacteristics.find(ANDROID_CONTROL_AF_AVAILABLE_MODES);
+    const bool autoFocusSupported = availableAfModes.count &&
+            std::find(availableAfModes.data.u8, availableAfModes.data.u8 + availableAfModes.count,
+                      ANDROID_CONTROL_AF_MODE_AUTO) !=
+                    availableAfModes.data.u8 + availableAfModes.count;
+    const uint8_t afMode = !isV500 || autoFocusSupported ? ANDROID_CONTROL_AF_MODE_AUTO
+                                                         : ANDROID_CONTROL_AF_MODE_OFF;
     UPDATE(md, ANDROID_CONTROL_AF_MODE, &afMode, 1);
 
     const uint8_t afTrigger = ANDROID_CONTROL_AF_TRIGGER_IDLE;
@@ -962,7 +979,9 @@ status_t ExternalCameraDeviceSession::initDefaultRequests() {
     int32_t maxFps = std::numeric_limits<int32_t>::min();
     for (const auto& supportedFormat : mSupportedFormats) {
         for (const auto& fr : supportedFormat.frameRates) {
-            int32_t framerateInt = static_cast<int32_t>(fr.getFramesPerSecond());
+            const double fps = fr.getFramesPerSecond();
+            const int32_t framerateInt = isV500 ? static_cast<int32_t>(std::lround(fps))
+                                               : static_cast<int32_t>(fps);
             if (maxFps < framerateInt) {
                 maxFps = framerateInt;
             }
@@ -1018,7 +1037,8 @@ status_t ExternalCameraDeviceSession::initDefaultRequests() {
 }
 
 status_t ExternalCameraDeviceSession::fillCaptureResult(common::V1_0::helper::CameraMetadata& md,
-                                                        nsecs_t timestamp) {
+                                                        nsecs_t timestamp,
+                                                        uint8_t v500AfState) {
     bool afTrigger = false;
     {
         std::lock_guard<std::mutex> lk(mAfTriggerLock);
@@ -1037,7 +1057,11 @@ status_t ExternalCameraDeviceSession::fillCaptureResult(common::V1_0::helper::Ca
     // over AF. We only simply fake the AF metadata based on the request
     // received here.
     uint8_t afState;
-    if (afTrigger) {
+    const auto facing = mCameraCharacteristics.find(ANDROID_LENS_FACING);
+    const bool isV500 = facing.count == 1 && facing.data.u8[0] != ANDROID_LENS_FACING_EXTERNAL;
+    if (v500AfState != UINT8_MAX) {
+        afState = v500AfState;
+    } else if (afTrigger && !isV500) {
         afState = ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED;
     } else {
         afState = ANDROID_CONTROL_AF_STATE_INACTIVE;
@@ -1104,7 +1128,18 @@ int ExternalCameraDeviceSession::configureV4l2StreamLocked(const SupportedV4L2Fo
               bufferSize, expectedMaxBufferSize);
         return -EINVAL;
     }
+    if (v4l2Fmt.fourcc == V4L2_PIX_FMT_NV21) {
+        if (!::v500::camera::validNv21Layout(fmt.fmt.pix.width, fmt.fmt.pix.height,
+                                             fmt.fmt.pix.bytesperline, bufferSize)) {
+            ALOGE("Invalid V4L2 NV21 layout %ux%u stride=%u sizeimage=%u", fmt.fmt.pix.width,
+                  fmt.fmt.pix.height, fmt.fmt.pix.bytesperline, bufferSize);
+            return -EINVAL;
+        }
+        ALOGI("V500 NV21 capture %ux%u stride=%u sizeimage=%u", fmt.fmt.pix.width,
+              fmt.fmt.pix.height, fmt.fmt.pix.bytesperline, bufferSize);
+    }
     mMaxV4L2BufferSize = bufferSize;
+    mV4l2Stride = fmt.fmt.pix.bytesperline;
 
     const double kDefaultFps = 30.0;
     double fps = std::numeric_limits<double>::max();
@@ -1274,7 +1309,7 @@ std::unique_ptr<V4L2Frame> ExternalCameraDeviceSession::dequeueV4l2FrameLocked(n
 
     return std::make_unique<V4L2Frame>(mV4l2StreamingFmt.width, mV4l2StreamingFmt.height,
                                        mV4l2StreamingFmt.fourcc, buffer.index, mV4l2Fd.get(),
-                                       buffer.bytesused, buffer.m.offset);
+                                       buffer.bytesused, buffer.m.offset, mV4l2Stride);
 }
 
 void ExternalCameraDeviceSession::enqueueV4l2Frame(const std::shared_ptr<V4L2Frame>& frame) {
@@ -1349,7 +1384,10 @@ bool ExternalCameraDeviceSession::isSupported(
     // ignoring v4l2Fmt.fourcc for now. Might need more subtle check if we support more v4l format
     // in the futrue.
     for (const auto& v4l2Fmt : supportedFormats) {
-        if (width == v4l2Fmt.width && height == v4l2Fmt.height) {
+        if ((width == v4l2Fmt.width && height == v4l2Fmt.height) ||
+            (v4l2Fmt.fourcc == V4L2_PIX_FMT_SBGGR10P && fmt != PixelFormat::Y16 &&
+             width <= v4l2Fmt.width && height <= v4l2Fmt.height &&
+             ::v500::camera::supportsScaledSize(width, height))) {
             return true;
         }
     }
@@ -1792,7 +1830,7 @@ Status ExternalCameraDeviceSession::processCaptureResult(std::shared_ptr<HalRequ
     }
 
     // Fill capture result metadata
-    fillCaptureResult(req->setting, req->shutterTs);
+    fillCaptureResult(req->setting, req->shutterTs, req->v500AfState);
     const camera_metadata_t* rawResult = req->setting.getAndLock();
     convertToAidl(rawResult, &result.result);
     req->setting.unlock(rawResult);
@@ -1924,8 +1962,8 @@ binder_status_t ExternalCameraDeviceSession::dump(int fd, const char** /*args*/,
 // Start ExternalCameraDeviceSession::BufferRequestThread functions
 ExternalCameraDeviceSession::BufferRequestThread::BufferRequestThread(
         std::weak_ptr<OutputThreadInterface> parent,
-        std::shared_ptr<ICameraDeviceCallback> callbacks)
-    : mParent(parent), mCallbacks(callbacks) {}
+        std::shared_ptr<ICameraDeviceCallback> callbacks, bool waitForFrameworkBuffers)
+    : mParent(parent), mCallbacks(callbacks), mWaitForFrameworkBuffers(waitForFrameworkBuffers) {}
 
 int ExternalCameraDeviceSession::BufferRequestThread::requestBufferStart(
         const std::vector<HalStreamBuffer>& bufReqs) {
@@ -1936,6 +1974,7 @@ int ExternalCameraDeviceSession::BufferRequestThread::requestBufferStart(
 
     {
         std::lock_guard<std::mutex> lk(mLock);
+        if (mWaitForFrameworkBuffers && mRequestWorkerFailed) return -1;
         if (mRequestingBuffer) {
             ALOGE("%s: BufferRequestThread does not support more than one concurrent request!",
                   __FUNCTION__);
@@ -1957,7 +1996,11 @@ int ExternalCameraDeviceSession::BufferRequestThread::waitForBufferRequestDone(
         return -1;
     }
 
-    if (mPendingReturnBufferReqs.empty()) {
+    if (mWaitForFrameworkBuffers) {
+        // CameraService already bounds buffer acquisition. Keep the request owned by the
+        // worker until it returns so late buffers are delivered with their original IDs.
+        mRequestDoneCond.wait(lk, [this] { return mBufferReqs.empty(); });
+    } else if (mPendingReturnBufferReqs.empty()) {
         std::chrono::milliseconds timeout = std::chrono::milliseconds(kReqProcTimeoutMs);
         auto st = mRequestDoneCond.wait_for(lk, timeout);
         if (st == std::cv_status::timeout) {
@@ -1966,13 +2009,12 @@ int ExternalCameraDeviceSession::BufferRequestThread::waitForBufferRequestDone(
             return -1;
         }
 
-        if (mPendingReturnBufferReqs.empty()) {
-            mRequestingBuffer = false;
-            ALOGE("%s: cameraservice did not return any buffers!", __FUNCTION__);
-            return -1;
-        }
     }
     mRequestingBuffer = false;
+    if (mPendingReturnBufferReqs.empty()) {
+        ALOGE("%s: cameraservice did not return any buffers!", __FUNCTION__);
+        return -1;
+    }
     *outBufReqs = std::move(mPendingReturnBufferReqs);
     mPendingReturnBufferReqs.clear();
     return 0;
@@ -2020,7 +2062,11 @@ bool ExternalCameraDeviceSession::BufferRequestThread::threadLoop() {
     if (!ret.isOk()) {
         ALOGE("%s: Transaction error: %d:%d", __FUNCTION__, ret.getExceptionCode(),
               ret.getServiceSpecificError());
-        mBufferReqs.clear();
+        {
+            std::lock_guard<std::mutex> lk(mLock);
+            mRequestWorkerFailed = true;
+            mBufferReqs.clear();
+        }
         mRequestDoneCond.notify_one();
         return false;
     }
@@ -2030,6 +2076,7 @@ bool ExternalCameraDeviceSession::BufferRequestThread::threadLoop() {
         if (bufRets.size() != mHalBufferReqs.size()) {
             ALOGE("%s: expect %zu buffer requests returned, only got %zu", __FUNCTION__,
                   mHalBufferReqs.size(), bufRets.size());
+            mRequestWorkerFailed = true;
             mBufferReqs.clear();
             lk.unlock();
             mRequestDoneCond.notify_one();
@@ -2039,6 +2086,7 @@ bool ExternalCameraDeviceSession::BufferRequestThread::threadLoop() {
         auto parent = mParent.lock();
         if (parent == nullptr) {
             ALOGE("%s: session has been disconnected!", __FUNCTION__);
+            mRequestWorkerFailed = true;
             mBufferReqs.clear();
             lk.unlock();
             mRequestDoneCond.notify_one();
@@ -2716,6 +2764,88 @@ void ExternalCameraDeviceSession::OutputThread::clearIntermediateBuffers() {
     mBlobBufferSize = 0;
 }
 
+void ExternalCameraDeviceSession::OutputThread::updateV500Autofocus(
+        HalRequest& req, const uint8_t* data, size_t dataSize) {
+    using ::v500::camera::FocusStatus;
+    using ::v500::camera::FocusUpdate;
+
+    const auto facing = mCameraCharacteristics.find(ANDROID_LENS_FACING);
+    const auto modes = mCameraCharacteristics.find(ANDROID_CONTROL_AF_AVAILABLE_MODES);
+    if (facing.count != 1 || facing.data.u8[0] != ANDROID_LENS_FACING_BACK ||
+        !modes.count || std::find(modes.data.u8, modes.data.u8 + modes.count,
+                                ANDROID_CONTROL_AF_MODE_AUTO) == modes.data.u8 + modes.count) {
+        return;
+    }
+
+    const auto triggerEntry = req.setting.find(ANDROID_CONTROL_AF_TRIGGER);
+    const uint8_t trigger = triggerEntry.count == 1 ? triggerEntry.data.u8[0]
+                                                  : ANDROID_CONTROL_AF_TRIGGER_IDLE;
+    const bool start = trigger == ANDROID_CONTROL_AF_TRIGGER_START &&
+            mV500PreviousTrigger != ANDROID_CONTROL_AF_TRIGGER_START;
+    mV500PreviousTrigger = trigger;
+    const auto mode = req.setting.find(ANDROID_CONTROL_AF_MODE);
+    const bool active = mode.count == 1 && mode.data.u8[0] == ANDROID_CONTROL_AF_MODE_AUTO;
+    // Only the online thread owns a live V4L2Frame. Offline requests copy its pixels.
+    const int fd = static_cast<const V4L2Frame&>(*req.frameIn).getFd();
+    FocusUpdate update{FocusStatus::Idle, std::nullopt};
+
+    if (mCameraMuted || !active || trigger == ANDROID_CONTROL_AF_TRIGGER_CANCEL) {
+        update = mV500Autofocus.cancel();
+        mV500FocusFailed = false;
+        mV500FocusMoveDoneNs = 0;
+    } else if (start) {
+        mV500FocusMoveDoneNs = 0;
+        v4l2_queryctrl range{.id = V4L2_CID_FOCUS_ABSOLUTE};
+        v4l2_control position{.id = V4L2_CID_FOCUS_ABSOLUTE};
+        if (TEMP_FAILURE_RETRY(ioctl(fd, VIDIOC_QUERYCTRL, &range)) ||
+            TEMP_FAILURE_RETRY(ioctl(fd, VIDIOC_G_CTRL, &position))) {
+            mV500Autofocus.cancel();
+            mV500FocusFailed = true;
+        } else {
+            mV500FocusFailed = false;
+            update = mV500Autofocus.start(range.minimum, range.maximum, range.step, position.value);
+        }
+    } else if (!mV500FocusFailed && req.shutterTs <= mV500FocusMoveDoneNs) {
+        // Pre-move captures may still be queued. Count the three settling
+        // frames only after the synchronous VCM write has returned.
+        update.status = FocusStatus::Searching;
+    } else if (!mV500FocusFailed) {
+        const auto& frame = *req.frameIn;
+        const auto width = static_cast<unsigned>(frame.mWidth);
+        const auto height = static_cast<unsigned>(frame.mHeight);
+        if (frame.mFourcc == V4L2_PIX_FMT_NV21) {
+            const bool valid = ::v500::camera::validNv21Layout(width, height, frame.mStride, dataSize);
+            update = mV500Autofocus.advanceLuma({valid ? data : nullptr, dataSize, frame.mStride,
+                                                  width, height});
+        } else {
+            update = mV500Autofocus.advance({data, dataSize, frame.mStride, width, height});
+        }
+    }
+
+    if (update.position) {
+        v4l2_control target{.id = V4L2_CID_FOCUS_ABSOLUTE, .value = *update.position};
+        if (TEMP_FAILURE_RETRY(ioctl(fd, VIDIOC_S_CTRL, &target))) {
+            mV500Autofocus.cancel();
+            mV500FocusFailed = !mCameraMuted && active &&
+                    trigger != ANDROID_CONTROL_AF_TRIGGER_CANCEL;
+            ALOGW("V500 focus write failed: %d", errno);
+        } else if (update.status == FocusStatus::Searching) {
+            mV500FocusMoveDoneNs = systemTime(SYSTEM_TIME_MONOTONIC);
+        }
+    }
+
+    req.v500AfState = ANDROID_CONTROL_AF_STATE_INACTIVE;
+    if (mCameraMuted || !active || trigger == ANDROID_CONTROL_AF_TRIGGER_CANCEL) return;
+    if (mV500FocusFailed || update.status == FocusStatus::Failed) {
+        req.v500AfState = ANDROID_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED;
+        mV500FocusFailed = true;
+    } else if (update.status == FocusStatus::Focused) {
+        req.v500AfState = ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED;
+    } else if (update.status == FocusStatus::Searching) {
+        req.v500AfState = ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN;
+    }
+}
+
 bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
     std::shared_ptr<HalRequest> req;
     auto parent = mParent.lock();
@@ -2740,7 +2870,10 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
         return false;
     };
 
-    if (req->frameIn->mFourcc != V4L2_PIX_FMT_MJPEG && req->frameIn->mFourcc != V4L2_PIX_FMT_Z16) {
+    const bool packedBayer = req->frameIn->mFourcc == V4L2_PIX_FMT_SBGGR10P;
+    const bool nv21 = req->frameIn->mFourcc == V4L2_PIX_FMT_NV21;
+    if (req->frameIn->mFourcc != V4L2_PIX_FMT_MJPEG &&
+        req->frameIn->mFourcc != V4L2_PIX_FMT_Z16 && !packedBayer && !nv21) {
         return onDeviceError("%s: do not support V4L2 format %c%c%c%c", __FUNCTION__,
                              req->frameIn->mFourcc & 0xFF, (req->frameIn->mFourcc >> 8) & 0xFF,
                              (req->frameIn->mFourcc >> 16) & 0xFF,
@@ -2766,10 +2899,10 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
     // Process camera mute state
     auto testPatternMode = req->setting.find(ANDROID_SENSOR_TEST_PATTERN_MODE);
     if (testPatternMode.count == 1) {
-        if (mCameraMuted != (testPatternMode.data.u8[0] != ANDROID_SENSOR_TEST_PATTERN_MODE_OFF)) {
+        if (mCameraMuted != (testPatternMode.data.i32[0] != ANDROID_SENSOR_TEST_PATTERN_MODE_OFF)) {
             mCameraMuted = !mCameraMuted;
             // Get solid color for test pattern, if any was set
-            if (testPatternMode.data.u8[0] == ANDROID_SENSOR_TEST_PATTERN_MODE_SOLID_COLOR) {
+            if (testPatternMode.data.i32[0] == ANDROID_SENSOR_TEST_PATTERN_MODE_SOLID_COLOR) {
                 auto entry = req->setting.find(ANDROID_SENSOR_TEST_PATTERN_DATA);
                 if (entry.count == 4) {
                     // Update the mute frame if the pattern color has changed
@@ -2787,9 +2920,11 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
         }
     }
 
+    if (packedBayer || nv21) updateV500Autofocus(*req, inData, inDataSize);
+
     // TODO: in some special case maybe we can decode jpg directly to gralloc output?
-    if (req->frameIn->mFourcc == V4L2_PIX_FMT_MJPEG) {
-        ATRACE_BEGIN("MJPGtoI420");
+    if (req->frameIn->mFourcc == V4L2_PIX_FMT_MJPEG || packedBayer || nv21) {
+        ATRACE_BEGIN("V4L2ToI420");
         res = 0;
         if (mCameraMuted) {
             res = libyuv::ConvertToI420(
@@ -2799,6 +2934,19 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
                     static_cast<uint8_t*>(mYu12FrameLayout.cr), mYu12FrameLayout.cStride, 0, 0,
                     mYu12Frame->mWidth, mYu12Frame->mHeight, mYu12Frame->mWidth,
                     mYu12Frame->mHeight, libyuv::kRotate0, libyuv::FOURCC_RAW);
+        } else if (nv21) {
+            res = ::v500::camera::nv21ToI420(
+                    inData, inDataSize, req->frameIn->mStride, mYu12Frame->mWidth,
+                    mYu12Frame->mHeight, static_cast<uint8_t*>(mYu12FrameLayout.y),
+                    mYu12FrameLayout.yStride, static_cast<uint8_t*>(mYu12FrameLayout.cb),
+                    static_cast<uint8_t*>(mYu12FrameLayout.cr), mYu12FrameLayout.cStride);
+        } else if (packedBayer) {
+            res = ::v500::camera::raw10ToI420(
+                    inData, inDataSize, req->frameIn->mStride, mYu12Frame->mWidth,
+                    mYu12Frame->mHeight, static_cast<uint8_t*>(mYu12FrameLayout.y),
+                    mYu12FrameLayout.yStride, static_cast<uint8_t*>(mYu12FrameLayout.cb),
+                    static_cast<uint8_t*>(mYu12FrameLayout.cr), mYu12FrameLayout.cStride)
+                    ? 0 : -EINVAL;
         } else {
             res = libyuv::MJPGToI420(
                     inData, inDataSize, static_cast<uint8_t*>(mYu12FrameLayout.y),
@@ -2846,7 +2994,7 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
     ALOGV("%s processing new request", __FUNCTION__);
     const int kSyncWaitTimeoutMs = 500;
     for (auto& halBuf : req->buffers) {
-        if (*(halBuf.bufPtr) == nullptr) {
+        if (halBuf.bufPtr == nullptr || *(halBuf.bufPtr) == nullptr) {
             ALOGW("%s: buffer for stream %d missing", __FUNCTION__, halBuf.streamId);
             halBuf.fenceTimeout = true;
         } else if (halBuf.acquireFence >= 0) {

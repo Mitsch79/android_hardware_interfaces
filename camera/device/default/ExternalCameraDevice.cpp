@@ -19,10 +19,13 @@
 #include <log/log.h>
 
 #include "ExternalCameraDevice.h"
+#include "V500Raw10.h"
+#include "V500ContrastAf.h"
 
 #include <aidl/android/hardware/camera/common/Status.h>
 #include <convert.h>
 #include <linux/videodev2.h>
+#include <cmath>
 #include <regex>
 #include <set>
 
@@ -44,6 +47,28 @@ const std::array<uint32_t, /*size*/ 2> kSupportedFourCCs{
 
 constexpr int MAX_RETRY = 5;                  // Allow retry v4l2 open failures a few times.
 constexpr int OPEN_RETRY_SLEEP_US = 100'000;  // 100ms * MAX_RETRY = 0.5 seconds
+
+int getV500Facing(int fd) {
+    v4l2_capability capability{};
+    if (TEMP_FAILURE_RETRY(ioctl(fd, VIDIOC_QUERYCAP, &capability)) < 0) {
+        return -1;
+    }
+    const char* card = reinterpret_cast<const char*>(capability.card);
+    if (!strncmp(card, "v500-rear", sizeof(capability.card))) {
+        return ANDROID_LENS_FACING_BACK;
+    }
+    if (!strncmp(card, "v500-front", sizeof(capability.card))) {
+        return ANDROID_LENS_FACING_FRONT;
+    }
+    return -1;
+}
+
+bool hasV500FocusControl(int fd) {
+    v4l2_queryctrl control{.id = V4L2_CID_FOCUS_ABSOLUTE};
+    return TEMP_FAILURE_RETRY(ioctl(fd, VIDIOC_QUERYCTRL, &control)) == 0 &&
+            !(control.flags & (V4L2_CTRL_FLAG_DISABLED | V4L2_CTRL_FLAG_READ_ONLY)) &&
+            ::v500::camera::validFocusRange(control.minimum, control.maximum, control.step);
+}
 
 const std::regex kDevicePathRE("/dev/video([0-9]+)");
 }  // namespace
@@ -276,6 +301,8 @@ status_t ExternalCameraDevice::initCameraCharacteristics() {
         return DEAD_OBJECT;
     }
 
+    mV500Facing = getV500Facing(fd.get());
+    mV500Focus = mV500Facing == ANDROID_LENS_FACING_BACK && hasV500FocusControl(fd.get());
     status_t ret;
     ret = initDefaultCharsKeys(&mCameraCharacteristics);
     if (ret != OK) {
@@ -332,6 +359,8 @@ status_t ExternalCameraDevice::initAvailableCapabilities(
                 hasDepth = true;
                 break;
             case V4L2_PIX_FMT_MJPEG:
+            case V4L2_PIX_FMT_NV21:
+            case V4L2_PIX_FMT_SBGGR10P:
                 hasColor = true;
                 break;
             default:
@@ -420,7 +449,7 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
     const uint8_t opticalStabilizationMode = ANDROID_LENS_OPTICAL_STABILIZATION_MODE_OFF;
     UPDATE(ANDROID_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION, &opticalStabilizationMode, 1);
 
-    const uint8_t facing = ANDROID_LENS_FACING_EXTERNAL;
+    const uint8_t facing = mV500Facing < 0 ? ANDROID_LENS_FACING_EXTERNAL : mV500Facing;
     UPDATE(ANDROID_LENS_FACING, &facing, 1);
 
     // android.noiseReduction
@@ -473,7 +502,8 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
     // natural display orientation. For devices with natural landscape display (ex: tablet/TV), the
     // orientation should be 0. For devices with natural portrait display (phone), the orientation
     // should be 270.
-    const int32_t orientation = mCfg.orientation;
+    const int32_t orientation = mV500Facing < 0 ? mCfg.orientation
+            : mV500Facing == ANDROID_LENS_FACING_BACK ? 90 : 270;
     UPDATE(ANDROID_SENSOR_ORIENTATION, &orientation, 1);
 
     // android.shading
@@ -602,8 +632,9 @@ status_t ExternalCameraDevice::initCameraControlsCharsKeys(
            ARRAY_SIZE(controlAeCompensationStep));
 
     // TODO: Check V4L2_CID_AUTO_FOCUS_*.
-    const uint8_t afAvailableModes[] = {ANDROID_CONTROL_AF_MODE_AUTO, ANDROID_CONTROL_AF_MODE_OFF};
-    UPDATE(ANDROID_CONTROL_AF_AVAILABLE_MODES, afAvailableModes, ARRAY_SIZE(afAvailableModes));
+    const uint8_t afAvailableModes[] = {ANDROID_CONTROL_AF_MODE_OFF, ANDROID_CONTROL_AF_MODE_AUTO};
+    UPDATE(ANDROID_CONTROL_AF_AVAILABLE_MODES, afAvailableModes,
+           mV500Facing < 0 || mV500Focus ? ARRAY_SIZE(afAvailableModes) : 1);
 
     // TODO: V4L2_CID_SCENE_MODE
     const uint8_t availableSceneMode = ANDROID_CONTROL_SCENE_MODE_DISABLED;
@@ -646,6 +677,8 @@ status_t ExternalCameraDevice::initOutputCharsKeys(
                 hasDepth = true;
                 break;
             case V4L2_PIX_FMT_MJPEG:
+            case V4L2_PIX_FMT_NV21:
+            case V4L2_PIX_FMT_SBGGR10P:
                 hasColor = true;
                 break;
             default:
@@ -669,8 +702,11 @@ status_t ExternalCameraDevice::initOutputCharsKeys(
         }
     }
     if (hasColor) {
+        const uint32_t colorFourcc = mV500Facing < 0 ? V4L2_PIX_FMT_MJPEG
+                : mV500Facing == ANDROID_LENS_FACING_BACK ? V4L2_PIX_FMT_SBGGR10P
+                                                        : mSupportedFormats.front().fourcc;
         status_t ret =
-                initOutputCharsKeysByFormat(metadata, V4L2_PIX_FMT_MJPEG, halFormats,
+                initOutputCharsKeysByFormat(metadata, colorFourcc, halFormats,
                                             ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT,
                                             ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS,
                                             ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS,
@@ -721,9 +757,42 @@ status_t ExternalCameraDevice::initOutputCharsKeysByFormat(
     std::vector<int64_t> minFrameDurations;
     std::vector<int64_t> stallDurations;
 
-    for (const auto& supportedFormat : mSupportedFormats) {
-        if (supportedFormat.fourcc != fourcc) {
-            // Skip 4CCs not meant for the halFormats
+    const bool includeRearNv21 = mV500Facing == ANDROID_LENS_FACING_BACK &&
+            fourcc == V4L2_PIX_FMT_SBGGR10P;
+    auto outputFormats = mSupportedFormats;
+    if (fourcc == V4L2_PIX_FMT_SBGGR10P) {
+        for (const auto& size : ::v500::camera::kScaledSizes) {
+            auto sameSize = [&](const SupportedV4L2Format& format) {
+                return (format.fourcc == fourcc ||
+                        (includeRearNv21 && format.fourcc == V4L2_PIX_FMT_NV21)) &&
+                        format.width == size.width && format.height == size.height;
+            };
+            if (std::any_of(mSupportedFormats.begin(), mSupportedFormats.end(), sameSize)) {
+                continue;
+            }
+            auto source = std::find_if(mSupportedFormats.begin(), mSupportedFormats.end(),
+                    [&](const SupportedV4L2Format& format) {
+                        return format.fourcc == fourcc && format.width >= size.width &&
+                                format.height >= size.height;
+                    });
+            if (source != mSupportedFormats.end()) {
+                auto scaled = *source;
+                scaled.width = size.width;
+                scaled.height = size.height;
+                outputFormats.push_back(std::move(scaled));
+            }
+        }
+    }
+    for (const auto& supportedFormat : outputFormats) {
+        const bool nativeRearColor = includeRearNv21 &&
+                supportedFormat.fourcc == V4L2_PIX_FMT_NV21;
+        if (supportedFormat.fourcc != fourcc && !nativeRearColor) continue;
+        if (includeRearNv21 && !nativeRearColor &&
+            std::any_of(mSupportedFormats.begin(), mSupportedFormats.end(), [&](const auto& format) {
+                return format.fourcc == V4L2_PIX_FMT_NV21 &&
+                        format.width == supportedFormat.width && format.height == supportedFormat.height;
+            })) {
+            // Prefer native NV21 timing for sizes shared with the RAW path.
             continue;
         }
         for (const auto& format : halFormats) {
@@ -779,11 +848,15 @@ status_t ExternalCameraDevice::calculateMinFps(
 
     for (const auto& supportedFormat : mSupportedFormats) {
         for (const auto& fr : supportedFormat.frameRates) {
-            int32_t frameRateInt = static_cast<int32_t>(fr.getFramesPerSecond());
+            const double fps = fr.getFramesPerSecond();
+            const int32_t frameRateInt = static_cast<int32_t>(fps);
             if (minFps > frameRateInt) {
                 minFps = frameRateInt;
             }
-            framerates.insert(frameRateInt);
+            // The V500's discrete sensor clocks produce slightly below
+            // 30 fps. AE ranges use nominal integers; stream timing stays fractional.
+            framerates.insert(mV500Facing >= 0 ? static_cast<int32_t>(std::lround(fps))
+                                                 : frameRateInt);
         }
     }
 
@@ -881,6 +954,7 @@ std::vector<SupportedV4L2Format> ExternalCameraDevice::getCandidateSupportedForm
         const std::vector<ExternalCameraConfig::FpsLimitation>& depthFpsLimits,
         const Size& minStreamSize, bool depthEnabled) {
     std::vector<SupportedV4L2Format> outFmts;
+    const int v500Facing = getV500Facing(fd);
     struct v4l2_fmtdesc fmtdesc {
         .index = 0, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE
     };
@@ -898,7 +972,10 @@ std::vector<SupportedV4L2Format> ExternalCameraDevice::getCandidateSupportedForm
         }
         auto it =
                 std::find(kSupportedFourCCs.begin(), kSupportedFourCCs.end(), fmtdesc.pixelformat);
-        if (it == kSupportedFourCCs.end()) {
+        const bool supported = v500Facing < 0 ? it != kSupportedFourCCs.end()
+                : fmtdesc.pixelformat == V4L2_PIX_FMT_SBGGR10P ||
+                  fmtdesc.pixelformat == V4L2_PIX_FMT_NV21;
+        if (!supported) {
             fmtdesc.index++;
             continue;
         }
@@ -938,6 +1015,15 @@ std::vector<SupportedV4L2Format> ExternalCameraDevice::getCandidateSupportedForm
             }
         }
         fmtdesc.index++;
+    }
+    if (v500Facing == ANDROID_LENS_FACING_FRONT &&
+        std::any_of(outFmts.begin(), outFmts.end(), [](const auto& format) {
+            return format.fourcc == V4L2_PIX_FMT_NV21;
+        })) {
+        // The front ISP produces native color. Keep RAW10P as the fallback for older kernels.
+        outFmts.erase(std::remove_if(outFmts.begin(), outFmts.end(), [](const auto& format) {
+            return format.fourcc != V4L2_PIX_FMT_NV21;
+        }), outFmts.end());
     }
     trimSupportedFormats(cropType, &outFmts);
     return outFmts;

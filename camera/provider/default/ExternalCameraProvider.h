@@ -68,7 +68,7 @@ class ExternalCameraProvider : public BnCameraProvider {
             bool* _aidl_return) override;
 
   private:
-    void addExternalCamera(const char* devName);
+    void addExternalCamera(const char* devName, const std::string& cameraId);
     void deviceAdded(const char* devName);
     void deviceRemoved(const char* devName);
     void updateAttachedCameras();
@@ -103,7 +103,7 @@ class ExternalCameraProvider : public BnCameraProvider {
 
     Mutex mLock;
     std::shared_ptr<ICameraProviderCallback> mCallback = nullptr;
-    std::unordered_map<std::string, CameraDeviceStatus> mCameraStatusMap;  // camera id -> status
+    std::unordered_map<std::string, std::string> mCameraDevicePaths;
     const ExternalCameraConfig mCfg;
     std::shared_ptr<HotplugThread> mHotPlugThread;
 };

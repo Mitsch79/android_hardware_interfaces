@@ -18,6 +18,8 @@
 #include <android/log.h>
 
 #include "ExternalCameraOfflineSession.h"
+#include "V500Nv21.h"
+#include "V500Raw10.h"
 
 #include <aidl/android/hardware/camera/device/BufferStatus.h>
 #include <aidl/android/hardware/camera/device/ErrorMsg.h>
@@ -166,7 +168,9 @@ status_t ExternalCameraOfflineSession::fillCaptureResult(common::V1_0::helper::C
     // over AF. We only simply fake the AF metadata based on the request
     // received here.
     uint8_t afState;
-    if (afTrigger) {
+    const auto facing = mChars.find(ANDROID_LENS_FACING);
+    const bool isV500 = facing.count == 1 && facing.data.u8[0] != ANDROID_LENS_FACING_EXTERNAL;
+    if (afTrigger && !isV500) {
         afState = ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED;
     } else {
         afState = ANDROID_CONTROL_AF_STATE_INACTIVE;
@@ -304,8 +308,10 @@ void ExternalCameraOfflineSession::initOutputThread() {
     // Grab a shared_ptr to 'this' from ndk::SharedRefBase::ref()
     std::shared_ptr<ExternalCameraOfflineSession> thiz = ref<ExternalCameraOfflineSession>();
 
+    const auto facing = mChars.find(ANDROID_LENS_FACING);
+    const bool isV500 = facing.count == 1 && facing.data.u8[0] != ANDROID_LENS_FACING_EXTERNAL;
     mBufferRequestThread = std::make_shared<ExternalCameraDeviceSession::BufferRequestThread>(
-            /*parent=*/thiz, mCallback);
+            thiz, mCallback, isV500);
     mBufferRequestThread->run();
 
     mOutputThread = std::make_shared<OutputThread>(/*parent=*/thiz, mCroppingType, mChars,
@@ -389,7 +395,10 @@ bool ExternalCameraOfflineSession::OutputThread::threadLoop() {
         return false;
     };
 
-    if (req->frameIn->mFourcc != V4L2_PIX_FMT_MJPEG && req->frameIn->mFourcc != V4L2_PIX_FMT_Z16) {
+    const bool packedBayer = req->frameIn->mFourcc == V4L2_PIX_FMT_SBGGR10P;
+    const bool nv21 = req->frameIn->mFourcc == V4L2_PIX_FMT_NV21;
+    if (req->frameIn->mFourcc != V4L2_PIX_FMT_MJPEG &&
+        req->frameIn->mFourcc != V4L2_PIX_FMT_Z16 && !packedBayer && !nv21) {
         return onDeviceError("%s: do not support V4L2 format %c%c%c%c", __FUNCTION__,
                              req->frameIn->mFourcc & 0xFF, (req->frameIn->mFourcc >> 8) & 0xFF,
                              (req->frameIn->mFourcc >> 16) & 0xFF,
@@ -413,14 +422,38 @@ bool ExternalCameraOfflineSession::OutputThread::threadLoop() {
     }
 
     // TODO: in some special case maybe we can decode jpg directly to gralloc output?
-    if (req->frameIn->mFourcc == V4L2_PIX_FMT_MJPEG) {
-        ATRACE_BEGIN("MJPGtoI420");
-        int convRes = libyuv::MJPGToI420(
+    if (req->frameIn->mFourcc == V4L2_PIX_FMT_MJPEG || packedBayer || nv21) {
+        ATRACE_BEGIN("V4L2ToI420");
+        const auto testPattern = req->setting.find(ANDROID_SENSOR_TEST_PATTERN_MODE);
+        int convRes;
+        if ((packedBayer || nv21) && testPattern.count == 1 &&
+            testPattern.data.i32[0] != ANDROID_SENSOR_TEST_PATTERN_MODE_OFF) {
+            convRes = libyuv::I420Rect(
+                    static_cast<uint8_t*>(mYu12FrameLayout.y), mYu12FrameLayout.yStride,
+                    static_cast<uint8_t*>(mYu12FrameLayout.cb), mYu12FrameLayout.cStride,
+                    static_cast<uint8_t*>(mYu12FrameLayout.cr), mYu12FrameLayout.cStride,
+                    0, 0, mYu12Frame->mWidth, mYu12Frame->mHeight, 16, 128, 128);
+        } else if (nv21) {
+            convRes = ::v500::camera::nv21ToI420(
+                    inData, inDataSize, req->frameIn->mStride, mYu12Frame->mWidth,
+                    mYu12Frame->mHeight, static_cast<uint8_t*>(mYu12FrameLayout.y),
+                    mYu12FrameLayout.yStride, static_cast<uint8_t*>(mYu12FrameLayout.cb),
+                    static_cast<uint8_t*>(mYu12FrameLayout.cr), mYu12FrameLayout.cStride);
+        } else if (packedBayer) {
+            convRes = ::v500::camera::raw10ToI420(
+                    inData, inDataSize, req->frameIn->mStride, mYu12Frame->mWidth,
+                    mYu12Frame->mHeight, static_cast<uint8_t*>(mYu12FrameLayout.y),
+                    mYu12FrameLayout.yStride, static_cast<uint8_t*>(mYu12FrameLayout.cb),
+                    static_cast<uint8_t*>(mYu12FrameLayout.cr), mYu12FrameLayout.cStride)
+                    ? 0 : -EINVAL;
+        } else {
+            convRes = libyuv::MJPGToI420(
                 inData, inDataSize, static_cast<uint8_t*>(mYu12FrameLayout.y),
                 mYu12FrameLayout.yStride, static_cast<uint8_t*>(mYu12FrameLayout.cb),
                 mYu12FrameLayout.cStride, static_cast<uint8_t*>(mYu12FrameLayout.cr),
                 mYu12FrameLayout.cStride, mYu12Frame->mWidth, mYu12Frame->mHeight,
                 mYu12Frame->mWidth, mYu12Frame->mHeight);
+        }
         ATRACE_END();
 
         if (convRes != 0) {
@@ -449,7 +482,7 @@ bool ExternalCameraOfflineSession::OutputThread::threadLoop() {
     ALOGV("%s processing new request", __FUNCTION__);
     const int kSyncWaitTimeoutMs = 500;
     for (auto& halBuf : req->buffers) {
-        if (*(halBuf.bufPtr) == nullptr) {
+        if (halBuf.bufPtr == nullptr || *(halBuf.bufPtr) == nullptr) {
             ALOGW("%s: buffer for stream %d missing", __FUNCTION__, halBuf.streamId);
             halBuf.fenceTimeout = true;
         } else if (halBuf.acquireFence >= 0) {
